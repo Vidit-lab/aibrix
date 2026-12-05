@@ -683,7 +683,8 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 }
 
 // TrackerKey returns a process-unique key for this request's gateway-internal PD load trackers
-// (the prefill/decode request trackers, the token-load ledger and the prefix credits). Callers
+// (the prefill/decode request trackers, the token-load ledger and the prefix credits) and its
+// buffered response-body state (the gateway's requestBuffers, streamBuffers and streamUsage). Callers
 // must key those maps by this, not by RequestID: RequestID equals the client traceparent trace
 // id when one is sent, so concurrent or retried requests can share it and corrupt one pod's load
 // accounting. RequestID stays the client-facing/propagated id for logs, headers and the engine rid.

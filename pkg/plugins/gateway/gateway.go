@@ -147,11 +147,22 @@ type Server struct {
 // stream usage. sync.Map makes the point-in-time lookup safe concurrently with
 // Process cleanup; callers should invoke it after Process returns when asserting
 // terminal cleanup.
+//
+// The state is keyed per request (see responseBodyStateKey), so this matches every
+// key that belongs to requestID, including those of concurrent requests sharing it.
 func HasRequestBuffers(requestID string) bool {
-	_, requestPresent := requestBuffers.Load(requestID)
-	_, streamPresent := streamBuffers.Load(requestID)
-	_, usagePresent := streamUsage.Load(requestID)
-	return requestPresent || streamPresent || usagePresent
+	for _, m := range []*sync.Map{&requestBuffers, &streamBuffers, &streamUsage} {
+		found := false
+		m.Range(func(key, _ any) bool {
+			k, _ := key.(string)
+			found = isResponseBodyStateKeyOf(k, requestID)
+			return !found
+		})
+		if found {
+			return true
+		}
+	}
+	return false
 }
 
 // recvResult is one (message, error) pair produced by a stream's srv.Recv().
@@ -471,9 +482,12 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		if st.model != "" && st.routerCtx != nil {
 			s.finishRequestCount(st)
 		}
-		requestBuffers.Delete(st.requestID)
-		streamBuffers.Delete(st.requestID)
-		streamUsage.Delete(st.requestID)
+		// Release only this request's body state: other requests from the same
+		// trace share st.requestID but keep their state under their own key.
+		bodyStateKey := responseBodyStateKey(st.routerCtx, st.requestID)
+		requestBuffers.Delete(bodyStateKey)
+		streamBuffers.Delete(bodyStateKey)
+		streamUsage.Delete(bodyStateKey)
 		// end spans created by this server
 		for _, span := range []trace.Span{st.toLastRespSpan, st.firstRespSpan, st.inferenceSpan} {
 			if span != nil {

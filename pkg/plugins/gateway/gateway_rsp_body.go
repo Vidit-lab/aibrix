@@ -371,7 +371,7 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 	if stream {
 		var streamRes *extProcPb.ProcessingResponse
 		var final bool
-		usage, final, streamRes = processStreamingResponse(requestID, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream)
+		usage, final, streamRes = processStreamingResponse(responseBodyStateKey(routerCtx, requestID), b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream)
 		if streamRes != nil {
 			complete = true
 			return streamRes, complete, usage
@@ -382,7 +382,7 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 		}
 	} else {
 		if isLanguageRequest(routerCtx.ReqPath) {
-			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponse(requestID, b)
+			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponse(responseBodyStateKey(routerCtx, requestID), b)
 			if processingRes != nil {
 				return processingRes, complete, usage
 			}
@@ -450,6 +450,40 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 			},
 		},
 	}, complete, usage
+}
+
+// responseBodyStateKey returns the key under which a request's response-body state is
+// kept in requestBuffers, streamBuffers and streamUsage. It is the routing context's
+// TrackerKey, not requestID: requestID is the client's trace id whenever a traceparent
+// is sent, so concurrent requests from one trace share it and would otherwise read,
+// overwrite and clean up each other's buffered bodies. requestID is the fallback only
+// for a context that has no tracker key.
+func responseBodyStateKey(routerCtx *types.RoutingContext, requestID string) string {
+	if routerCtx != nil {
+		if key := routerCtx.TrackerKey(); key != "" {
+			return key
+		}
+	}
+	return requestID
+}
+
+// isResponseBodyStateKeyOf reports whether key is the response-body state key of a
+// request with requestID: either requestID itself or a TrackerKey minted from it,
+// which is requestID followed by "-" and a 16-hex-digit nonce.
+func isResponseBodyStateKeyOf(key, requestID string) bool {
+	if key == requestID {
+		return true
+	}
+	nonce, ok := strings.CutPrefix(key, requestID+"-")
+	if !ok || len(nonce) != 16 {
+		return false
+	}
+	for _, c := range nonce {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func isLanguageRequest(requestPath string) bool {

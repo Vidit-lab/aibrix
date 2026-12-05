@@ -902,6 +902,62 @@ func TestHandleVideoJobResponseBody_RegistersCreateAndRewritesID(t *testing.T) {
 	assert.False(t, HasRequestBuffers(requestID), "the buffer must be released once the body is complete")
 }
 
+// TestHandleVideoJobResponseBody_SharedTraceIDKeepsBuffersApart covers two concurrent
+// video creates whose requests share a trace id, and so a request id. Each response
+// must be buffered on its own so both jobs are registered with their own backend id.
+func TestHandleVideoJobResponseBody_SharedTraceIDKeepsBuffersApart(t *testing.T) {
+	s, _, registry := newTestVideoJobServer(t)
+	ctx := context.Background()
+	requestID := "7ef92f3577b34da6a3ce929d0e0e4739"
+
+	pod := readyPod("pod-a", "ns-a", "10.0.0.5")
+	newCtx := func() *types.RoutingContext {
+		rc := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "alice")
+		rc.ReqPath = PathVideos
+		rc.ReqHeaders = map[string]string{methodKey: http.MethodPost}
+		rc.SetTargetPod(pod)
+		return rc
+	}
+	ctxA, ctxB := newCtx(), newCtx()
+	t.Cleanup(func() {
+		for _, key := range []string{requestID, ctxA.TrackerKey(), ctxB.TrackerKey()} {
+			requestBuffers.Delete(key)
+		}
+	})
+
+	fullA := `{"id":"video_gen_a","status":"queued","model":"wan2.1"}`
+	fullB := `{"id":"video_gen_b","status":"queued","model":"wan2.1"}`
+	mid := len(fullA) / 2
+
+	_, complete, handled := s.handleVideoJobResponseBody(ctx, requestID, ctxA, &extProcPb.ProcessingRequest_ResponseBody{
+		ResponseBody: &extProcPb.HttpBody{Body: []byte(fullA[:mid])},
+	})
+	require.True(t, handled)
+	require.False(t, complete)
+
+	respB, complete, handled := s.handleVideoJobResponseBody(ctx, requestID, ctxB, &extProcPb.ProcessingRequest_ResponseBody{
+		ResponseBody: &extProcPb.HttpBody{Body: []byte(fullB), EndOfStream: true},
+	})
+	require.True(t, handled)
+	require.True(t, complete)
+	require.Nil(t, respB.GetImmediateResponse(), "B's create must not be parsed together with A's partial body")
+
+	respA, complete, handled := s.handleVideoJobResponseBody(ctx, requestID, ctxA, &extProcPb.ProcessingRequest_ResponseBody{
+		ResponseBody: &extProcPb.HttpBody{Body: []byte(fullA[mid:]), EndOfStream: true},
+	})
+	require.True(t, handled)
+	require.True(t, complete)
+	require.Nil(t, respA.GetImmediateResponse(), "A's create must be assembled from its own chunks")
+
+	records, err := listTestAsyncJobs(ctx, registry, "scope:user:alice", asyncjob.AsyncJobTypeVideo)
+	require.NoError(t, err)
+	backendIDs := make([]string, 0, len(records))
+	for _, record := range records {
+		backendIDs = append(backendIDs, record.BackendJobID)
+	}
+	assert.ElementsMatch(t, []string{"video_gen_a", "video_gen_b"}, backendIDs)
+}
+
 // TestHandleVideoJobResponseBody_AppliesBackendExpiry checks the backend's own
 // expires_at wins over the default TTL, so aibrix never advertises a job for
 // longer than the pod will keep it.

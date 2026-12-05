@@ -172,6 +172,18 @@ func (m *mockProcessServer) SetTrailer(metadata.MD)       {}
 func (m *mockProcessServer) SendMsg(interface{}) error    { return nil }
 func (m *mockProcessServer) RecvMsg(interface{}) error    { return nil }
 
+// hasBodyStateFor reports whether m holds response-body state for requestID under
+// any of its keys (see responseBodyStateKey).
+func hasBodyStateFor(m *sync.Map, requestID string) bool {
+	found := false
+	m.Range(func(key, _ any) bool {
+		k, _ := key.(string)
+		found = isResponseBodyStateKeyOf(k, requestID)
+		return !found
+	})
+	return found
+}
+
 // newProcessTestServer creates a minimal Server for Process tests.
 func newProcessTestServer(shutdownCh <-chan struct{}, c *MockCache) *Server {
 	return &Server{
@@ -359,8 +371,7 @@ func TestProcess_CleansRequestBufferOnExitBeforeResponseEnd(t *testing.T) {
 	err := s.Process(srv)
 
 	assert.Equal(t, io.EOF, err)
-	_, ok := requestBuffers.Load(requestID)
-	assert.False(t, ok, "expected request buffer to be removed when Process exits before response end")
+	assert.False(t, hasBodyStateFor(&requestBuffers, requestID), "expected request buffer to be removed when Process exits before response end")
 
 	srv.AssertExpectations(t)
 	mc.AssertExpectations(t)
@@ -426,10 +437,10 @@ func TestProcess_CleansStreamUsageWhenStreamIsCutOff(t *testing.T) {
 	}).Times(3)
 	// The client goes away before the stream ends.
 	srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Run(func(args mock.Arguments) {
-		_, kept := streamUsage.Load(requestID)
+		kept := hasBodyStateFor(&streamUsage, requestID)
 		assert.True(t, kept, "the running usage should be held until the stream ends")
-		_, requestBuffered := requestBuffers.Load(requestID)
-		_, streamBuffered := streamBuffers.Load(requestID)
+		requestBuffered := hasBodyStateFor(&requestBuffers, requestID)
+		streamBuffered := hasBodyStateFor(&streamBuffers, requestID)
 		assert.True(t, !requestBuffered && !streamBuffered && HasRequestBuffers(requestID),
 			"HasRequestBuffers should report the running usage on its own")
 	}).Once()
@@ -444,6 +455,88 @@ func TestProcess_CleansStreamUsageWhenStreamIsCutOff(t *testing.T) {
 
 	srv.AssertExpectations(t)
 	mc.AssertExpectations(t)
+}
+
+// TestProcess_CleanupKeepsBodyStateOfRequestWithSameTraceID covers two concurrent
+// requests that share a trace id. When A's Process exits, its cleanup must release
+// only A's response-body state: B's carried-over partial SSE line must survive, or
+// B's final usage is lost and never charged against TPM.
+func TestProcess_CleanupKeepsBodyStateOfRequestWithSameTraceID(t *testing.T) {
+	mc := &MockCache{}
+	mc.On("AddRequestCount", mock.Anything, mock.Anything, mock.Anything).Return(int64(0))
+	mc.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+	mc.On("HasModel", mock.Anything).Return(true)
+	pods := &utils.PodArray{Pods: []*v1.Pod{
+		{
+			Status: v1.PodStatus{
+				PodIP:      "1.2.3.4",
+				Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+			},
+		},
+	}}
+	mc.On("ListPodsByModel", mock.Anything).Return(pods, nil)
+
+	const traceID = "6de92f3577b34da6a3ce929d0e0e4738"
+	s := newProcessTestServer(openShutdownCh(), mc)
+
+	// B is mid-stream: its usage line is split across two chunks, so its tail is held.
+	ctxB := types.NewRoutingContext(context.Background(), "random", "test", "", traceID, "")
+	ctxB.ReqPath = PathChatCompletions
+	t.Cleanup(func() {
+		for _, key := range []string{traceID, ctxB.TrackerKey()} {
+			requestBuffers.Delete(key)
+			streamBuffers.Delete(key)
+			streamUsage.Delete(key)
+		}
+		ctxB.Delete()
+	})
+	respB, _, _ := s.HandleResponseBody(context.Background(), ctxB, traceID,
+		&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte(`data: {"choices":[],"usage":{"prompt_tok`)},
+		}}, utils.User{}, 0, "test", true, false)
+	require.Nil(t, respB.GetImmediateResponse())
+
+	// A, from the same trace, is routed and then goes away; its Process exits.
+	srv := &mockProcessServer{ctx: context.Background()}
+	req := &extProcPb.ProcessingRequest{}
+	recvCount := 0
+	srv.On("Recv").Return(req, nil).Run(func(args mock.Arguments) {
+		switch recvCount {
+		case 0:
+			req.Request = &extProcPb.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extProcPb.HttpHeaders{
+					Headers: &configPb.HeaderMap{
+						Headers: []*configPb.HeaderValue{
+							{Key: ":routing-strategy", Value: "random", RawValue: []byte("random")},
+							{Key: ":path", Value: "/v1/chat/completions", RawValue: []byte("/v1/chat/completions")},
+							{Key: HeaderTraceParent, Value: "00-" + traceID + "-00f067aa0ba902b7-01", RawValue: []byte("00-" + traceID + "-00f067aa0ba902b7-01")},
+						},
+					},
+				},
+			}
+		case 1:
+			req.Request = &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{
+					Body: []byte(`{"model": "test", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "hello"}]}`),
+				},
+			}
+		}
+		recvCount++
+	}).Times(2)
+	srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Once()
+	srv.On("Send", mock.Anything).Return(nil)
+
+	assert.Equal(t, io.EOF, s.Process(srv))
+	srv.AssertExpectations(t)
+
+	// B's stream then finishes, and its usage must still be counted.
+	respB, completeB, usageB := s.HandleResponseBody(context.Background(), ctxB, traceID,
+		&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte("ens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\ndata: [DONE]\n\n"), EndOfStream: true},
+		}}, utils.User{}, 0, "test", true, false)
+	require.Nil(t, respB.GetImmediateResponse())
+	assert.True(t, completeB)
+	assert.Equal(t, int64(7), usageB.TotalTokens, "B's usage must survive A's cleanup")
 }
 
 // TestProcess_RecvGRPCCanceled verifies that a gRPC Canceled error from Recv

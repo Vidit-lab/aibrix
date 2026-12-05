@@ -1563,8 +1563,7 @@ func TestHandleResponseBody_AudioSpeechBatchPassesThrough(t *testing.T) {
 		assert.Equal(t, TokenUsage{}, usage, "a speech batch carries no token usage")
 	}
 
-	_, buffered := requestBuffers.Load(requestID)
-	assert.False(t, buffered, "the response must not be held in the language-response buffer")
+	assert.False(t, hasBodyStateFor(&requestBuffers, requestID), "the response must not be held in the language-response buffer")
 }
 
 // TestHandleResponseBody_ChatCompletionsBatchIsMetered: the engine answers a batch with one
@@ -2482,8 +2481,7 @@ func TestHandleResponseBody_ContinuousUsageStatsFinalizesAtStreamEnd(t *testing.
 				assert.Equal(t, final, usage)
 			}
 			mockRL.AssertExpectations(t)
-			_, pending := streamUsage.Load(requestID)
-			assert.False(t, pending, "the running usage is dropped once the request is finalized")
+			assert.False(t, hasBodyStateFor(&streamUsage, requestID), "the running usage is dropped once the request is finalized")
 		})
 	}
 }
@@ -2721,4 +2719,110 @@ func TestHandleResponseHeaders_ErrorBodyFraming(t *testing.T) {
 			}
 		})
 	}
+}
+
+// sharedTraceRequestID is the request id two concurrent requests get when both carry a
+// traceparent from the same distributed trace: HandleRequestHeaders replaces each
+// request's own id with the trace id, which every span of the trace shares.
+const sharedTraceRequestID = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+// newSharedTraceContexts returns two routing contexts for distinct requests that share
+// sharedTraceRequestID, and removes any response-body state either leaves behind.
+func newSharedTraceContexts(t *testing.T) (*types.RoutingContext, *types.RoutingContext) {
+	t.Helper()
+	contexts := make([]*types.RoutingContext, 2)
+	for i := range contexts {
+		rc := types.NewRoutingContext(context.Background(), "random", "m", "", sharedTraceRequestID, "")
+		rc.ReqPath = PathChatCompletions
+		contexts[i] = rc
+	}
+	t.Cleanup(func() {
+		for _, key := range []string{sharedTraceRequestID, contexts[0].TrackerKey(), contexts[1].TrackerKey()} {
+			requestBuffers.Delete(key)
+			streamBuffers.Delete(key)
+			streamUsage.Delete(key)
+		}
+		for _, rc := range contexts {
+			rc.Delete()
+		}
+	})
+	return contexts[0], contexts[1]
+}
+
+func sharedTraceBodyChunk(body string, endOfStream bool) *extProcPb.ProcessingRequest {
+	return &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{
+		ResponseBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: endOfStream},
+	}}
+}
+
+// TestHandleResponseBody_SharedTraceIDKeepsNonStreamBodiesApart covers two concurrent
+// non-streamed responses whose requests share a trace id. Each response must be
+// buffered on its own: B's complete body must not be parsed together with A's partial
+// one, and A must still assemble its own body afterwards.
+func TestHandleResponseBody_SharedTraceIDKeepsNonStreamBodiesApart(t *testing.T) {
+	s := &Server{}
+	ctxA, ctxB := newSharedTraceContexts(t)
+	ctx := context.Background()
+
+	respA, completeA, _ := s.HandleResponseBody(ctx, ctxA, sharedTraceRequestID,
+		sharedTraceBodyChunk(`{"model":"m","choices":[{"message":{"content":"hel`, false), utils.User{}, 0, "m", false, false)
+	require.False(t, completeA)
+	require.Nil(t, respA.GetImmediateResponse())
+
+	respB, completeB, usageB := s.HandleResponseBody(ctx, ctxB, sharedTraceRequestID,
+		sharedTraceBodyChunk(`{"model":"m","usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`, true),
+		utils.User{}, 0, "m", false, false)
+	require.True(t, completeB)
+	require.Nil(t, respB.GetImmediateResponse(), "B's valid response must not be replaced by an error")
+	assert.Equal(t, int64(7), usageB.TotalTokens)
+
+	respA, completeA, usageA := s.HandleResponseBody(ctx, ctxA, sharedTraceRequestID,
+		sharedTraceBodyChunk(`lo"}}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`, true),
+		utils.User{}, 0, "m", false, false)
+	require.True(t, completeA)
+	require.Nil(t, respA.GetImmediateResponse(), "A's valid response must not be replaced by an error")
+	assert.Equal(t, int64(3), usageA.TotalTokens)
+}
+
+// TestHandleResponseBody_SharedTraceIDKeepsStreamTailsApart covers two concurrent
+// streams whose requests share a trace id. A's trailing partial SSE line must be
+// carried to A's next chunk only, never prepended to B's.
+func TestHandleResponseBody_SharedTraceIDKeepsStreamTailsApart(t *testing.T) {
+	s := &Server{}
+	ctxA, ctxB := newSharedTraceContexts(t)
+	ctx := context.Background()
+
+	respA, _, _ := s.HandleResponseBody(ctx, ctxA, sharedTraceRequestID,
+		sharedTraceBodyChunk("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"cont", false),
+		utils.User{}, 0, "m", true, false)
+	require.Nil(t, respA.GetImmediateResponse())
+
+	respB, _, usageB := s.HandleResponseBody(ctx, ctxB, sharedTraceRequestID,
+		sharedTraceBodyChunk("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n", false),
+		utils.User{}, 0, "m", true, false)
+	require.Nil(t, respB.GetImmediateResponse(), "B's healthy stream must not be cut off")
+	assert.Equal(t, int64(7), usageB.TotalTokens)
+
+	respA, _, usageA := s.HandleResponseBody(ctx, ctxA, sharedTraceRequestID,
+		sharedTraceBodyChunk("ent\":\"b\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\ndata: [DONE]\n\n", true),
+		utils.User{}, 0, "m", true, false)
+	require.Nil(t, respA.GetImmediateResponse(), "A's stream must resume from its own carried-over line")
+	assert.Equal(t, int64(3), usageA.TotalTokens)
+}
+
+// TestIsResponseBodyStateKeyOf pins which keys HasRequestBuffers attributes to a request:
+// the request id itself and tracker keys minted from it, but not another request's id
+// that merely starts with it.
+func TestIsResponseBodyStateKeyOf(t *testing.T) {
+	rc := types.NewRoutingContext(context.Background(), "random", "m", "", sharedTraceRequestID, "")
+	t.Cleanup(rc.Delete)
+
+	assert.True(t, isResponseBodyStateKeyOf(sharedTraceRequestID, sharedTraceRequestID))
+	assert.True(t, isResponseBodyStateKeyOf(rc.TrackerKey(), sharedTraceRequestID))
+	assert.True(t, isResponseBodyStateKeyOf(responseBodyStateKey(rc, "ignored"), sharedTraceRequestID))
+	assert.False(t, isResponseBodyStateKeyOf(rc.TrackerKey(), "other"))
+	assert.False(t, isResponseBodyStateKeyOf(sharedTraceRequestID+"-retry", sharedTraceRequestID))
+	assert.False(t, isResponseBodyStateKeyOf(sharedTraceRequestID+"-0123456789abcdeg", sharedTraceRequestID))
+	assert.Equal(t, "fallback", responseBodyStateKey(nil, "fallback"))
+	assert.Equal(t, "fallback", responseBodyStateKey(&types.RoutingContext{}, "fallback"))
 }
